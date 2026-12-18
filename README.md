@@ -165,7 +165,7 @@ cost **$0.00025**. Run `delegate.py stats` to see your own numbers.
 ## Install: macOS and Linux
 
 ```bash
-git clone https://github.com/<your-github-user>/claude-deepseek-delegate.git
+git clone https://github.com/muthusankar54/claude-deepseek-delegate.git
 cd claude-deepseek-delegate
 ./install.sh --with-instructions
 ```
@@ -187,7 +187,7 @@ The installer symlinks the skill folder into every tool it finds installed:
 In PowerShell:
 
 ```powershell
-git clone https://github.com/<your-github-user>/claude-deepseek-delegate.git
+git clone https://github.com/muthusankar54/claude-deepseek-delegate.git
 cd claude-deepseek-delegate
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithInstructions
 ```
