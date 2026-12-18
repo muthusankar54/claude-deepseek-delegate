@@ -1,0 +1,25 @@
+{
+  "version": "2026-12-18",
+  "source": "https://api-docs.deepseek.com/quick_start/pricing",
+  "currency": "USD per 1M tokens",
+  "note": "Estimate only. Off-peak is half of peak. Chinese public holidays (off-peak all day) are not modelled. Override with $DSD_HOME/prices.json.",
+  "peak_windows_utc": [["01:00", "04:00"], ["06:00", "10:00"]],
+  "models": {
+    "deepseek-flash": {
+      "off_peak": {"input_cache_hit": 0.003, "input_cache_miss": 0.15, "output": 0.60},
+      "peak": {"input_cache_hit": 0.006, "input_cache_miss": 0.30, "output": 1.20}
+    },
+    "deepseek-v4-flash": {
+      "off_peak": {"input_cache_hit": 0.003, "input_cache_miss": 0.15, "output": 0.60},
+      "peak": {"input_cache_hit": 0.006, "input_cache_miss": 0.30, "output": 1.20}
+    },
+    "deepseek-chat": {
+      "off_peak": {"input_cache_hit": 0.003, "input_cache_miss": 0.15, "output": 0.60},
+      "peak": {"input_cache_hit": 0.006, "input_cache_miss": 0.30, "output": 1.20}
+    },
+    "deepseek-v4-pro": {
+      "off_peak": {"input_cache_hit": 0.022, "input_cache_miss": 0.66, "output": 1.98},
+      "peak": {"input_cache_hit": 0.044, "input_cache_miss": 1.32, "output": 3.96}
+    }
+  }
+}

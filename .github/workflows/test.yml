@@ -1,0 +1,32 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.9", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit and end-to-end tests (fake model API, no key needed)
+        run: python -m unittest discover -s tests -v
+      - name: Installer syntax (bash)
+        if: runner.os != 'Windows'
+        run: bash -n install.sh
+      - name: Installer dry run in a throwaway home (PowerShell)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'home'
+          New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude","$env:USERPROFILE\.codex" | Out-Null
+          ./install.ps1 -WithInstructions
+          ./install.ps1 -WithInstructions
+          if (-not (Test-Path "$env:USERPROFILE\.claude\skills\deepseek-delegate\SKILL.md")) { throw 'junction missing' }
+          ./install.ps1 -Uninstall

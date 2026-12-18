@@ -1,0 +1,267 @@
+"""Tests for delegate.py. Run: python3 -m unittest discover -s tests -v"""
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skill/deepseek-delegate/scripts"))
+import delegate as ds  # noqa: E402
+
+KOTLIN = 'package demo\n\nfun greet(name: String): String {\n    return "Hello, $name"\n}\n'
+SPEC = """# Greeting
+## Change
+Change the greeting and add a farewell file.
+## Acceptance criteria
+- greet returns "Hi, <name>"
+- [ ] farewell.kt defines bye()
+## Notes
+- not a criterion
+"""
+
+
+def block(path: str, search: str, replace: str) -> str:
+    return f"FILE: {path}\n<<<<<<< SEARCH\n{search}=======\n{replace}>>>>>>> REPLACE\n"
+
+
+GOOD_REPLY = (block("demo.kt", '    return "Hello, $name"\n',
+                    '    return "Hi, $name" // NOTE(deepseek): AC1 kept the template\n')
+              + block("farewell.kt", "", 'package demo\n\nfun bye() = "Bye"\n'))
+
+
+def fake_api(content: str, finish: str = "stop", model: str = "deepseek-flash"):
+    def api(**kwargs):
+        return {"id": "resp-1", "model": model,
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200,
+                          "prompt_cache_hit_tokens": 400},
+                "choices": [{"finish_reason": finish,
+                             "message": {"content": content, "reasoning_content": "thinking"}}]}
+    return api
+
+
+class UnitTests(unittest.TestCase):
+    root = Path("/nonexistent-root")
+
+    def test_acceptance_criteria_parsed_until_next_heading(self):
+        criteria = ds.parse_acceptance_criteria(SPEC)
+        self.assertEqual([c["id"] for c in criteria], ["AC1", "AC2"])
+        self.assertEqual(criteria[1]["text"], "farewell.kt defines bye()")
+
+    def test_parse_and_apply_edits(self):
+        edits = ds.parse_edits("prose\n```\n" + GOOD_REPLY + "```")
+        changes = ds.apply_edits(self.root, {"demo.kt": KOTLIN}, edits)
+        self.assertIn('"Hi, $name"', changes["demo.kt"][1])
+        self.assertIsNone(changes["farewell.kt"][0])
+
+    def test_edit_errors_have_kinds(self):
+        cases = [([ds.Edit("demo.kt", "nope\n", "x\n")], "edit_mismatch"),
+                 ([ds.Edit("demo.kt", "}\n", "}\n\n")], "edit_ambiguous"),
+                 ([ds.Edit("../x.kt", "", "x\n")], "unsafe_path"),
+                 ([ds.Edit("app/.env", "", "x\n")], "secret_blocked")]
+        text = KOTLIN + "fun other() {\n}\n"
+        for edits, kind in cases:
+            with self.subTest(kind=kind), self.assertRaises(ds.ToolError) as ctx:
+                ds.apply_edits(self.root, {"demo.kt": text}, edits)
+            self.assertEqual(ctx.exception.kind, kind)
+
+    def test_missing_final_newline_preserved_in_diff(self):
+        changes = ds.apply_edits(self.root, {"f.txt": "a\nb"}, [ds.Edit("f.txt", "b\n", "c\n")])
+        self.assertEqual(changes["f.txt"][1], "a\nc")
+        self.assertIn("\\ No newline at end of file", ds.make_diff(changes))
+
+    def test_secret_detection(self):
+        self.assertEqual(ds.find_secret("x\nkey = " + "sk-" + "ant-" + "abcdefghijklmnopqrstuvwxyz" + "\n")[0], "sk- API key")
+        self.assertEqual(ds.find_secret("pass" + 'word = "' + "correcthorse" + 'battery"')[0], "hard-coded credential")
+        self.assertIsNone(ds.find_secret(KOTLIN + 'val label = "password"\n'))
+
+    def test_cost_peak_and_off_peak(self):
+        prices = json.loads(ds.PRICES_FILE.read_text())
+        usage = {"prompt_tokens": 1_000_000, "prompt_cache_hit_tokens": 0, "completion_tokens": 0}
+        peak = dt.datetime(2026, 12, 16, 2, 0, tzinfo=dt.timezone.utc)      # Wednesday 02:00
+        off = dt.datetime(2026, 12, 16, 12, 0, tzinfo=dt.timezone.utc)      # Wednesday 12:00
+        weekend = dt.datetime(2026, 12, 19, 2, 0, tzinfo=dt.timezone.utc)   # Saturday 02:00
+        self.assertEqual(ds.estimate_cost(prices, "deepseek-flash", usage, peak), (0.30, "peak"))
+        self.assertEqual(ds.estimate_cost(prices, "deepseek-flash", usage, off), (0.15, "off_peak"))
+        self.assertEqual(ds.estimate_cost(prices, "deepseek-flash", usage, weekend)[1], "off_peak")
+        self.assertEqual(ds.estimate_cost(prices, "mystery-model", usage, off), (None, "unknown"))
+
+    def test_cache_hits_billed_at_cache_rate(self):
+        prices = json.loads(ds.PRICES_FILE.read_text())
+        off = dt.datetime(2026, 12, 16, 12, 0, tzinfo=dt.timezone.utc)
+        usage = {"prompt_tokens": 1_000_000, "prompt_cache_hit_tokens": 1_000_000}
+        self.assertEqual(ds.estimate_cost(prices, "deepseek-flash", usage, off)[0], 0.003)
+
+    def test_invoker_detection(self):
+        for env, expected in (({"DSD_INVOKER": "gemini"}, "gemini"), ({"CLAUDECODE": "1"}, "claude"),
+                              ({"GEMINI_CLI": "1"}, "gemini"), ({"CODEX_HOME": "/x"}, "openai"),
+                              ({}, "unknown")):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(ds.detect_invoker(), expected)
+
+    def test_judge_score_formula(self):
+        parsed = {"criteria": [{"id": "AC1", "met": True}, {"id": "AC2", "met": False}],
+                  "scores": {"a": 4, "b": 4, "c": 2, "d": 2}}
+        self.assertEqual(ds.judge_score(parsed), (0.625, 0.5, 0.75))
+        self.assertEqual(ds.judge_score({"criteria": [], "scores": {"a": 4}})[0], 1.0)
+
+    def test_extract_json_from_fenced_reply(self):
+        self.assertEqual(ds.extract_json('```json\n{"verdict":"accept"}\n```')["verdict"], "accept")
+        with self.assertRaises(ds.ToolError):
+            ds.extract_json("no json here")
+
+
+class EndToEnd(unittest.TestCase):
+    """Whole pipeline in a temporary git repo, with fake model APIs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve() / "repo"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        (self.root / ".gitignore").write_text("ignored.kt\n.deepseek/\n")
+        (self.root / "demo.kt").write_text(KOTLIN)
+        (self.root / "ignored.kt").write_text("x\n")
+        (self.root / "spec.md").write_text(SPEC)
+        self.home = Path(self.tmp.name) / "home"
+        self.old_cwd = os.getcwd()
+        os.chdir(self.root)
+        self.env = mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key",
+                                                "ANTHROPIC_API_KEY": "test-key",
+                                                "DSD_HOME": str(self.home),
+                                                "DSD_INVOKER": "claude"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        os.chdir(self.old_cwd)
+        self.tmp.cleanup()
+
+    def cli(self, *argv, api=None, judge_api=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ds.run(list(argv), api=api or fake_api(GOOD_REPLY), judge_api=judge_api)
+        return code, out.getvalue()
+
+    def spans(self):
+        return [json.loads(line) for line in
+                (self.root / ".deepseek/trace.jsonl").read_text().splitlines()]
+
+    def test_run_json_result_trace_and_global_sink(self):
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--task-id", "t1", "--json")
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["round"], 1)
+        self.assertEqual(result["invoker"], "claude")
+        self.assertEqual(len(result["acceptance_criteria"]), 2)
+        self.assertEqual(result["notes"], ['return "Hi, $name" // NOTE(deepseek): AC1 kept the template'])
+        self.assertEqual(result["usage"]["cache_hit_tokens"], 400)
+        self.assertIsNotNone(result["usage"]["cost_usd_estimate"])
+        self.assertEqual((self.root / "demo.kt").read_text(), KOTLIN)   # not applied
+        run_dir = Path(result["artifacts"])
+        for name in ("spec.md", "prompt.md", "response.md", "reasoning.md", "diff.patch"):
+            self.assertTrue((run_dir / name).is_file(), name)
+
+        spans = self.spans()
+        names = [s["name"] for s in spans]
+        for expected in ("deepseek_delegate.context", "chat deepseek-flash",
+                         "deepseek_delegate.edits", "deepseek_delegate.check", "deepseek_delegate.run"):
+            self.assertIn(expected, names)
+        root = next(s for s in spans if s["name"] == "deepseek_delegate.run")
+        self.assertTrue(all(s["trace_id"] == root["trace_id"] for s in spans))
+        self.assertTrue(all(s["parent_span_id"] == root["span_id"]
+                            for s in spans if s is not root))
+        attrs = root["attributes"]
+        self.assertEqual(attrs["gen_ai.usage.input_tokens"], 1000)
+        self.assertEqual(attrs["deepseek_delegate.files_changed"], 2)
+        self.assertEqual(len((self.home / "trace.jsonl").read_text().splitlines()), len(spans))
+        self.assertNotIn("test-key", (self.root / ".deepseek/trace.jsonl").read_text())
+
+    def test_apply_flag_writes_files(self):
+        code, _ = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn('"Hi, $name"', (self.root / "demo.kt").read_text())
+        self.assertTrue((self.root / "farewell.kt").exists())
+
+    def test_failures_are_traced_with_error_type(self):
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--json",
+                             api=fake_api(block("demo.kt", "nope\n", "x\n")))
+        self.assertEqual(code, 5)
+        self.assertEqual(json.loads(out)["error_type"], "edit_mismatch")
+        root = next(s for s in self.spans() if s["name"] == "deepseek_delegate.run")
+        self.assertEqual(root["status"], "error")
+        self.assertEqual(root["attributes"]["error.type"], "edit_mismatch")
+
+    def test_truncated_and_blocked(self):
+        code, _ = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", api=fake_api("FILE:", "length"))
+        self.assertEqual(code, 4)
+        code, _ = self.cli("run", "--spec", "spec.md", "-f", "ignored.kt")
+        self.assertEqual(code, 2)
+
+    def test_round_cap(self):
+        bad = fake_api(block("demo.kt", "nope\n", "x\n"))
+        for expected in (5, 5, 7):
+            code, _ = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--task-id", "cap",
+                               "--max-rounds", "2", api=bad)
+            self.assertEqual(code, expected)
+
+    def test_verdict_judge_stats_trace(self):
+        _, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--task-id", "t2", "--json")
+        run_id = json.loads(out)["run_id"]
+        code, _ = self.cli("verdict", run_id, "--met", "AC1", "--unmet", "AC2",
+                           "--tests", "pass", "--accepted", "no", "--notes", "farewell missing")
+        self.assertEqual(code, 0)
+        verdict = next(s for s in self.spans() if s["name"] == "deepseek_delegate.verdict")
+        self.assertEqual(verdict["attributes"]["deepseek_delegate.match_score"], 0.5)
+
+        judge_reply = json.dumps({"criteria": [{"id": "AC1", "met": True, "evidence": "line 4"},
+                                               {"id": "AC2", "met": True, "evidence": "new file"}],
+                                  "scores": {"spec_compliance": 4, "correctness": 4,
+                                             "scope_discipline": 4, "style_consistency": 4},
+                                  "verdict": "accept", "summary": "fine"})
+        seen = {}
+
+        def judge_api(**kwargs):
+            seen.update(kwargs)
+            return {"model": "claude-sonnet-5-5", "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    "choices": [{"message": {"content": judge_reply}}]}
+
+        code, out = self.cli("judge", run_id, "--json", judge_api=judge_api)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["score"], 1.0)
+        self.assertIn("# Diff", seen["messages"][1]["content"])
+        self.assertEqual(seen["model"], "claude-sonnet-5-5")
+
+        code, out = self.cli("stats", "--json")
+        stats = json.loads(out)
+        self.assertEqual(stats["runs"], 1)
+        self.assertEqual(stats["verdicts"]["avg_match"], 0.5)
+        self.assertEqual(stats["judge"]["avg_abs_gap_vs_verdict"], 0.5)
+        self.assertEqual(stats["by_invoker"]["claude"]["avg_match"], 0.5)
+        self.assertEqual(stats["tokens"]["cache_hit_ratio"], 0.4)
+
+        code, out = self.cli("trace", "t2")
+        self.assertEqual(code, 0)
+        self.assertIn("deepseek_delegate.verdict", out)
+        self.assertIn("deepseek_delegate.judge", out)
+
+    def test_dry_run_calls_no_api(self):
+        def boom(**_):
+            raise AssertionError("API called")
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--dry-run", api=boom)
+        self.assertEqual(code, 0)
+        self.assertIn("2 acceptance criteria", out)
+        _, out = self.cli("stats", "--json")
+        self.assertEqual(json.loads(out)["runs"], 0)   # dry runs are not counted
+
+
+if __name__ == "__main__":
+    unittest.main()

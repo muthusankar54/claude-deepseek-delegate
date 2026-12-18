@@ -1,0 +1,88 @@
+---
+name: deepseek-delegate
+description: Delegate a well-specified code implementation task to DeepSeek to save cost, then review, test and score the result. Use when the change is clear and contained (a function, a screen, a test file, a refactor with a known shape across 1-5 files) and you can state acceptance criteria. Not for design, debugging unknown failures, security-sensitive code, or tasks you cannot specify. Works from Claude Code, OpenAI Codex and Gemini CLI. Logs traces, token usage, cost, latency and how well each result matched the spec.
+license: MIT
+compatibility: Requires python3 (3.9+), git, network access to api.deepseek.com and DEEPSEEK_API_KEY in the environment.
+metadata:
+  version: "1.0.0"
+  role: implementation-only
+---
+
+# DeepSeek delegate
+
+You are the **lead**: you research, design, write the spec, review, test and decide.
+DeepSeek is the **implementer**: it only writes code from your spec. Never hand it design
+decisions, debugging of unknown failures, or anything you could not review line by line.
+
+The script is `scripts/delegate.py` in this skill's folder. Typical locations:
+`~/.claude/skills/deepseek-delegate/` (Claude Code, also `${CLAUDE_SKILL_DIR}`) and
+`~/.agents/skills/deepseek-delegate/` (Gemini CLI, Codex). Below, `DSD` means
+`python3 <that folder>/scripts/delegate.py` (on Windows: `py -3` or `python` instead of
+`python3`, e.g. `%USERPROFILE%\.claude\skills\deepseek-delegate\scripts\delegate.py`).
+Run it from inside the target git repo.
+
+## When to delegate
+
+Delegate when **all** hold: the change is clear; 1-5 files; you can write observable
+acceptance criteria; the repo has a build or tests you can run; no secrets are involved.
+Do it yourself when: it is a one-line fix (faster to type), the cause is unknown, it
+touches auth/crypto/payments/migrations, or it needs files you must not send off-machine.
+
+## Workflow
+
+1. **Spec.** Write a spec file from `references/spec-template.md`. Name exact files,
+   signatures and constraints. End with `## Acceptance criteria` bullets (they become
+   AC1, AC2, ... and are scored). Keep it in the system temp dir, not the repo.
+2. **Run.**
+   ```bash
+   DSD run --spec <spec.md> -f <file1> -f <file2> --task-id <short-slug> --invoker <claude|openai|gemini> --json
+   ```
+   Pass every file DeepSeek must edit with `-f`. Use one `--task-id` for all rounds of a
+   task. Read the JSON: `status`, `diff`, `files`, `notes`, `usage`, `next_steps`.
+   `--dry-run` builds the prompt without calling the API.
+3. **Review the diff** (`diff` path) before applying: read every `NOTE(deepseek)` line,
+   check each criterion, reject out-of-scope edits. See `references/review-rubric.md`.
+4. **Apply and test.** `git apply <diff>`, then run the project's build and tests.
+5. **Record the verdict** for every run that exited 0 and that you reviewed (this is how
+   match quality is tracked). Runs that exit non-zero are already traced with their
+   `error.type`; do not record a verdict for them. The `run_id` is in the JSON either way:
+   ```bash
+   DSD verdict <run_id> --met AC1,AC2 --unmet AC3 --tests pass|fail|skipped --accepted yes|no --notes "<one line>"
+   ```
+6. **Iterate or take over.** If tests fail or criteria are unmet, revert
+   (`git apply -R <diff>`), save the errors and your review notes to a file, and rerun with
+   the same `--task-id` plus `--feedback <file>`. The script stops after 3 rounds
+   (exit 7). After two failed rounds on the same point, implement it yourself.
+7. **Report back** to the user in a few lines: what DeepSeek did, what you changed, test
+   result, match score, tokens and estimated cost (from the JSON `usage`).
+
+## Exit codes and what to do
+
+| code | meaning | do |
+|---|---|---|
+| 0 | diff ready and `git apply --check` passed | review, apply, test, verdict |
+| 1 | usage error (missing key, bad path, empty spec) | fix and rerun |
+| 2 | secret guard blocked a file or text | remove the secret or drop the file; never bypass |
+| 3 | API error | check key, network, DeepSeek status; retry later |
+| 4 | no edits or output cut off | split the task or raise `--max-tokens` |
+| 5 | an edit did not match the file | rerun with the error as `--feedback` |
+| 6 | diff does not apply | check for local edits, rerun |
+| 7 | round cap reached | implement it yourself; or once, on the **same** `--task-id`, rerun with `--model deepseek-v4-pro --max-rounds 4` |
+
+## Observability
+
+- `DSD stats` (this repo) or `DSD stats --global` (all repos), `--since 7d`, `--json`:
+  runs, success rate, rounds per task, tokens, cache-hit ratio, cost, latency, average
+  match per invoker, judge-vs-verdict gap, failure types.
+- `DSD trace <run_id|task_id>`: the span tree for one run or task.
+- Optional audit: `DSD judge <run_id> --provider anthropic|openai|gemini --model <id>`
+  scores the diff as an LLM judge from a different model family.
+- Schema and attribute names: `references/observability.md`.
+
+## Rules
+
+- Never print, log, paste or put an API key in a spec, feedback file or command line.
+- Never send git-ignored files, secrets, credentials or customer data. The guard blocks the
+  common cases; you are still responsible.
+- Default model `deepseek-flash`; use `--model deepseek-v4-pro` only for harder tasks.
+- DeepSeek's code is unreviewed code from an external model: you own the review.
