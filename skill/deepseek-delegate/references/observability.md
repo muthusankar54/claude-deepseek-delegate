@@ -46,6 +46,7 @@ https://github.com/open-telemetry/semantic-conventions-genai before exporting):
 Tool attributes (`deepseek_delegate.*`): `run_id`, `task_id`, `round`, `invoker`, `repo`,
 `version`, `status`, `exit_code`, `context_files`, `context_bytes`, `acceptance_criteria`,
 `edit_blocks`, `files_changed`, `lines_added`, `lines_removed`, `notes`,
+`findings_high`, `findings_medium`, `finding_rules`,
 `cost_usd`, `price_tier`, `reasoning_chars`; verdict: `reviewer`, `match_score`,
 `criteria_met`, `criteria_unmet`, `criteria_total`, `tests`, `accepted`, `notes`;
 judge: `judge.score`, `judge.criteria_ratio`, `judge.rubric`, `judge.scores`,
@@ -53,7 +54,11 @@ judge: `judge.score`, `judge.criteria_ratio`, `judge.rubric`, `judge.scores`,
 
 `error.type` values: `secret_blocked`, `usage`, `http_<code>`, `network`, `bad_response`,
 `truncated`, `no_edits`, `no_change`, `edit_mismatch`, `edit_ambiguous`,
-`edit_unseen_file`, `unsafe_path`, `check_failed`, `apply_failed`, `round_cap`.
+`edit_unseen_file`, `unsafe_path`, `protected_path`, `hidden_chars`, `review_required`,
+`check_failed`, `apply_failed`, `round_cap`.
+
+Span `deepseek_delegate.inspect` (between `edits` and `check`) holds the output-safety
+scan of every line DeepSeek added.
 
 ## What `stats` reports
 

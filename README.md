@@ -56,10 +56,12 @@ not given. The lead stays responsible for every line that lands.
                                             builds prompt (spec, AC1..n,
                                             file contents)            ───────▶ SEARCH/REPLACE
                                                                      ◀─────── edit blocks
-                                            applies edits in memory,
-                                            builds a unified diff,
-                                            git apply --check
- 2. reads JSON result     ◀── diff, notes, usage, cost, next_steps
+                                            validates paths, blocks protected
+                                            files and hidden characters,
+                                            applies edits in memory, scans added
+                                            code for risky patterns, builds a
+                                            unified diff, git apply --check
+ 2. reads JSON result     ◀── diff, findings, notes (untrusted), usage, cost
  3. reviews diff, applies it, runs tests
  4. records verdict       ── verdict ──▶    match score per criterion
  5. (optional) audit      ── judge ────▶    LLM-as-judge from another model family
@@ -77,6 +79,10 @@ Key design choices:
 - **Acceptance criteria are first-class.** Bullets under `## Acceptance criteria` become
   `AC1`, `AC2`, … DeepSeek is told it is scored on each one; your verdict and the judge
   score against the same ids. Unmet criteria must be marked `NOTE(deepseek): ACn …`.
+- **Untrusted by default.** Everything DeepSeek writes is checked before it reaches your
+  tree or your agent: protected files and hidden Unicode are refused (exit 8), risky code
+  comes back as `findings`, and its text is sanitized and labelled untrusted. See
+  [Safety and privacy](#safety-and-privacy).
 - **Bounded retries.** Rounds of one task share a `--task-id`; after 3 rounds the tool
   exits 7 and tells the lead to take over.
 - **One Python file, standard library only.** Runs anywhere Python 3.9+ and git run.
@@ -280,7 +286,7 @@ In src/Intake.kt add `fun nextReminderLabel(nowHour: Int, intervalHours: Int, en
 
 Environment: `DEEPSEEK_API_KEY` (required), `DSD_MODEL`, `DSD_BASE_URL`, `DSD_HOME`
 (default `~/.deepseek-delegate`), `DSD_INVOKER` (`claude|openai|gemini`), `DSD_JUDGE_MODEL`.
-Exit codes 0–7 and what the agent should do for each are in
+Exit codes 0–8 and what the agent should do for each are in
 [`SKILL.md`](skill/deepseek-delegate/SKILL.md#exit-codes-and-what-to-do).
 
 ## Observability: stats, traces and the LLM judge
@@ -322,10 +328,37 @@ Schema and attribute names: [`references/observability.md`](skill/deepseek-deleg
   non-UTF-8 files and **git-ignored files**. It scans the spec, feedback and every file for
   private keys, cloud/API tokens and hard-coded passwords, and reports only the location,
   never the secret.
-- **Model output is untrusted.** Paths DeepSeek writes are validated (no absolute paths,
-  no `..`, nothing in `.git`, no secret-named files), and it can edit only files you sent.
+- **Model output is untrusted, and treated that way.** Prompt injection can come in through
+  your repo's files (aimed at DeepSeek) or through DeepSeek's reply (aimed at your agent).
+  - *Paths:* relative POSIX only; no `..`, backslashes, drive letters, `.git` at any depth
+    or case, reserved Windows names, or symlinks that leave the repo. DeepSeek can edit
+    only files you sent with `-f`.
+  - *Protected files:* DeepSeek can never write agent instruction files (`CLAUDE.md`,
+    `AGENTS.md`, `GEMINI.md`, `.claude/`, `.cursor/`, `.mcp.json`), `.envrc`, `*.pth` or
+    `.deepseek/`, and can never create CI workflows, git hooks or editor settings (exit 8).
+  - *Hidden characters:* invisible, bidirectional ("Trojan Source"), Unicode-tag and
+    terminal control characters in added code are refused (exit 8).
+  - *Findings:* added lines are scanned for process execution, `eval`, network calls (with
+    hosts), obfuscated blobs, disabled TLS, sensitive paths, secrets, destructive commands
+    and dependency/manifest changes. `--apply` will not apply a diff with a high finding;
+    `--strict` fails on one.
+  - *Back to your agent:* `NOTE(deepseek)` text and any echoed model or server text is
+    stripped of control characters, capped and labelled untrusted. SKILL.md tells the
+    agent never to follow instructions in it.
+  - *Prompt hardening:* the implementer prompt carries security rules, file blocks switch to
+    random tags if a file tries to fake one, and the judge sees the diff in random
+    `<untrusted-…>` tags.
+- **Transport.** `--base-url` must be `https` (plain `http` only for localhost), redirects
+  are never followed (the API key never goes to another host), responses are capped at
+  32 MB, and `--extra-body` cannot replace the model, messages or tools.
+- **Run records stay local.** `.deepseek/` holds full prompts and responses; the tool adds it
+  to `.git/info/exclude` so it is never committed.
 - **API keys are never logged.** Traces hold usage and metadata, not credentials.
 - **You review everything.** Nothing is applied without `--apply` or your own `git apply`.
+  Review before running tests: tests execute DeepSeek's code with your permissions. A
+  container or sandbox is safer for untrusted repos.
+- **What the checks cannot do.** Pattern scans catch common risky code, not every malicious
+  change; logic bugs and subtle backdoors still need a human or lead-agent review.
 
 Report security issues privately through GitHub's "Report a vulnerability" on this repo.
 
@@ -339,6 +372,8 @@ Report security issues privately through GitHub's "Report a vulnerability" on th
 | `SEARCH text not found` (exit 5) | rerun with the error as `--feedback`; files must be passed with `-f` |
 | `git apply --check failed` (exit 6) | you have local edits to those files; commit or stash, then rerun |
 | round cap (exit 7) | take over, or once retry on the same task id with `--model deepseek-v4-pro --max-rounds 4` |
+| `protected_path`, `unsafe_path`, `hidden_chars` (exit 8) | DeepSeek tried something unsafe; make that change yourself |
+| `review_required` (exit 8) | high-risk findings: review the saved diff line by line, then `git apply` it yourself if the spec asked for it |
 | Windows: `python3` not found | use `py -3` or `python` |
 | Codex/Gemini can't reach the API | allow network to `api.deepseek.com` in its sandbox settings |
 
