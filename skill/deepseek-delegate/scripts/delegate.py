@@ -1095,12 +1095,11 @@ def run_command(cmd: str, cwd: Path, env: dict[str, str], timeout: float) -> tup
 
 
 @contextlib.contextmanager
-def test_worktree(root: Path, links: list[str]) -> Iterator[Path]:
+def test_worktree(root: Path, copies: list[str]) -> Iterator[Path]:
     """A detached worktree holding the working tree as it is now: HEAD, plus uncommitted
     changes, plus untracked files that are not ignored (ignored ones, like .env, stay out)."""
     tmp = Path(tempfile.mkdtemp(prefix="dsd-test-"))
     tree = tmp / "tree"
-    made: list[Path] = []
     added = git(root, "worktree", "add", "--detach", "--quiet", str(tree), "HEAD")
     if added.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1122,24 +1121,25 @@ def test_worktree(root: Path, links: list[str]) -> Iterator[Path]:
                 continue
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, tree / rel)
-        for raw in links:
+        for raw in copies:
+            # A copy, never a link: whatever the tests write must not reach the real repo.
             rel = to_repo_path(root, raw)
             src, dst = root / rel, tree / rel
             if not src.exists():
-                raise ToolError(f"--test-link {raw}: does not exist", 1, "usage")
+                raise ToolError(f"--test-copy {raw}: does not exist", 1, "usage")
             if dst.exists() or dst.is_symlink():
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             try:
-                os.symlink(src, dst, target_is_directory=src.is_dir())
-            except OSError as exc:
-                raise ToolError(f"--test-link {raw}: {exc}", 1, "test_setup") from None
-            made.append(dst)
+                if src.is_dir():
+                    shutil.copytree(src, dst, symlinks=True)   # links inside are not followed
+                else:
+                    shutil.copy2(src, dst)
+            except (OSError, shutil.Error) as exc:
+                raise ToolError(f"--test-copy {raw}: {safe_text(str(exc), 300)}", 1,
+                                "test_setup") from None
         yield tree
     finally:
-        for link in made:   # remove links first so nothing below can follow them
-            with contextlib.suppress(OSError):
-                link.unlink()
         git(root, "worktree", "remove", "--force", str(tree))
         shutil.rmtree(tmp, ignore_errors=True)
         git(root, "worktree", "prune")
@@ -1151,7 +1151,7 @@ def run_tests(root: Path, diff_path: Path, args: argparse.Namespace, run_dir: Pa
         env = test_env(args.test_env)
         started = time.monotonic()
         log: list[str] = []
-        with test_worktree(root, args.test_link) as tree:
+        with test_worktree(root, args.test_copy) as tree:
             applied = git(tree, "apply", "--whitespace=nowarn", str(diff_path))
             if applied.returncode != 0:
                 raise ToolError(f"the diff does not apply in the test worktree: "
@@ -1234,8 +1234,8 @@ def cmd_run(args: argparse.Namespace, api: ApiFn) -> int:
                 raise ToolError("--fix-rounds must be between 0 and 5", 1, "usage")
             if args.test_cmd:
                 check_test_command(args)
-            elif args.test_setup or args.test_link or args.test_env:
-                raise ToolError("--test-setup, --test-link and --test-env need --test-cmd",
+            elif args.test_setup or args.test_copy or args.test_env:
+                raise ToolError("--test-setup, --test-copy and --test-env need --test-cmd",
                                 1, "usage")
             if round_no > args.max_rounds:
                 raise ToolError(f"task {task_id} already had {round_no - 1} round(s), over "
@@ -1759,6 +1759,8 @@ def cmd_usage(args: argparse.Namespace) -> int:
         raise ToolError("give --task-id or --run-id", 1, "usage")
     if min(args.input, args.output, args.cache_read) < 0:
         raise ToolError("token counts cannot be negative", 1, "usage")
+    if args.cost is not None and args.cost < 0:
+        raise ToolError("--cost cannot be negative", 1, "usage")
     cost = args.cost
     if cost is None:
         cost, _ = estimate_cost(load_prices(), args.model,
@@ -2112,9 +2114,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     run.add_argument("--test-timeout", type=float, default=600.0)
     run.add_argument("--test-env", action="append", default=[], metavar="NAME",
                      help="extra environment variable passed to the tests (never secrets)")
-    run.add_argument("--test-link", action="append", default=[], metavar="PATH",
-                     help="git-ignored repo path to symlink into the test worktree, "
-                          "e.g. node_modules")
+    run.add_argument("--test-copy", action="append", default=[], metavar="PATH",
+                     help="git-ignored repo path copied into the test worktree, e.g. "
+                          "node_modules; large folders make each attempt slower")
     run.add_argument("--fix-rounds", type=int,
                      help="automatic extra attempts on edit or test failures, 0-5 "
                           "(default 2 with --test-cmd, else 0)")

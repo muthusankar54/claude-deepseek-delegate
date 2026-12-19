@@ -43,8 +43,9 @@ touches auth/crypto/payments/migrations, or it needs files you must not send off
    `--test-cmd` (no shell; quote it as one argument) runs each attempt in a throwaway git
    worktree with secrets removed from the environment and sends failures back to DeepSeek,
    up to `--fix-rounds` (default 2) more attempts, so you only review a diff whose tests
-   pass. `--test-setup` (e.g. an install step) and `--test-link node_modules` help projects
-   whose dependencies are git-ignored. Use one `--task-id` for all rounds of a task. Read the
+   pass. For projects whose dependencies are git-ignored, `--test-copy node_modules` copies
+   them into the worktree (the tests can't change the originals; large folders slow each
+   attempt), or `--test-setup` runs an install step instead. Use one `--task-id` for all rounds of a task. Read the
    JSON: `status`, `preflight`, `tests`, `attempts`, `diff`, `findings`, `notes`, `usage`,
    `next_steps`. `--dry-run` builds the prompt (and runs pre-flight) without calling the API.
    **Pre-flight** warns before any tokens are spent: `no_criteria`, `too_many_files`,

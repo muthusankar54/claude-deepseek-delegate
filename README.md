@@ -279,7 +279,7 @@ In src/Intake.kt add `fun nextReminderLabel(nowHour: Int, intervalHours: Int, en
 | Command | Purpose |
 |---|---|
 | `run --spec F -f FILE ...` | delegate one round. `--task-id`, `--feedback`, `--previous-diff`, `--model`, `--apply`, `--dry-run`, `--json`, `--max-rounds` (3), `--max-tokens` (16384), `--extra-body JSON` |
-| `run ... -r TEST --test-cmd "CMD"` | test loop: `-r` files are read-only, each attempt is tested in a throwaway worktree, failures go back to DeepSeek. `--fix-rounds` (2), `--test-setup`, `--test-link PATH`, `--test-env NAME`, `--test-timeout` (600) |
+| `run ... -r TEST --test-cmd "CMD"` | test loop: `-r` files are read-only, each attempt is tested in a throwaway worktree, failures go back to DeepSeek. `--fix-rounds` (2), `--test-setup`, `--test-copy PATH`, `--test-env NAME`, `--test-timeout` (600) |
 | `run ... --preflight warn\|strict\|off` | checks before any API call (criteria, file count, lead-only topics, truncation risk); `--max-files` (5) |
 | `usage --task-id T --model M --input N --output N` | record tokens the lead spent, for net cost in `stats` (`--role`, `--cost`, `--run-id`) |
 | `verdict RUN_ID` | record your review: `--met/--unmet AC ids` or `--match 0-1`, `--tests pass\|fail\|skipped`, `--accepted yes\|no`, `--notes` |
@@ -395,7 +395,7 @@ Report security issues privately through GitHub's "Report a vulnerability" on th
 | `preflight` (exit 1) | the spec has no criteria, too many files, a lead-only topic or may truncate: tighten it or do it yourself |
 | tests still fail (exit 9) | read the last `tests-N.log` in the run folder; fix it yourself or rerun once with a sharper spec |
 | `could not create a test worktree` | the repo needs at least one commit; `--test-cmd` tests against HEAD plus your uncommitted changes |
-| tests can't find dependencies | add `--test-link node_modules` (or your ignored deps folder) or `--test-setup "<install command>"` |
+| tests can't find dependencies | add `--test-copy node_modules` (or your ignored deps folder; it is copied, so the tests can't change the original), or for a big folder `--test-setup "<install command>"` |
 | Windows: `python3` not found | use `py -3` or `python` |
 | Codex/Gemini can't reach the API | allow network to `api.deepseek.com` in its sandbox settings |
 

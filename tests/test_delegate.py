@@ -701,6 +701,30 @@ class LoopEndToEnd(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("net:", out)
 
+    def test_test_copy_writes_stay_in_the_worktree(self):
+        with open(self.root / ".git/info/exclude", "a") as exclude:
+            exclude.write("cache/\n")
+        (self.root / "cache").mkdir()
+        (self.root / "cache/seed.txt").write_text("seed")
+        writer = ("import pathlib; c = pathlib.Path('cache'); "
+                  "assert (c / 'seed.txt').read_text() == 'seed'; "
+                  "(c / 'out.txt').write_text('written by the tests')")
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--test-copy", "cache",
+                             "--test-cmd", cmdline(sys.executable, "-c", writer), "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["tests"]["status"], "pass")
+        self.assertFalse((self.root / "cache/out.txt").exists())   # nothing wrote through
+        self.assertEqual((self.root / "cache/seed.txt").read_text(), "seed")
+        self.assertEqual(self.worktrees(), 1)
+
+    def test_negative_manual_cost_is_refused(self):
+        with self.assertRaises(ds.ToolError) as ctx:   # main() turns this into exit 1
+            self.cli("usage", "--task-id", "t", "--model", "m", "--cost", "-1")
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), (1, "--cost cannot be negative"))
+        trace = self.root / ".deepseek/trace.jsonl"
+        names = [s["name"] for s in self.spans()] if trace.exists() else []
+        self.assertNotIn("deepseek_delegate.usage", names)
+
 
 if __name__ == "__main__":
     unittest.main()
