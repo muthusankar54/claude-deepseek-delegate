@@ -401,6 +401,25 @@ class SecurityUnitTests(unittest.TestCase):
         self.assertRegex(hostile, r'<file-[0-9a-f]{12} path="a\.kt">')
 
 
+class LineEndingTests(unittest.TestCase):
+    """Git for Windows checks files out with CRLF; DeepSeek writes LF."""
+
+    def test_crlf_file_is_edited_as_lf_and_keeps_crlf(self):
+        changes = ds.apply_edits(Path("/nonexistent-root"), {"w.kt": "a\r\nb\r\n"},
+                                 [ds.Edit("w.kt", "b\n", "c\nd\n")])
+        self.assertEqual(changes["w.kt"][1], "a\r\nc\r\nd\r\n")
+        prompt = ds.build_messages("s", [], {"w.kt": "a\r\nb\r\n"}, None, None)[1]["content"]
+        self.assertNotIn("\r", prompt)
+
+    def test_mixed_line_endings_are_left_alone(self):
+        self.assertFalse(ds.is_crlf("a\r\nb\n"))
+        self.assertFalse(ds.is_crlf("a\nb\n"))
+
+    def test_diff_splits_on_lf_only(self):
+        diff = ds.make_diff({"f.txt": ("a\n\x0c\nb\n", "a\n\x0c\nc\n")})
+        self.assertNotIn("No newline", diff)
+
+
 @unittest.skipIf(os.name == "nt", "symlinks need extra rights on Windows")
 class SymlinkTests(unittest.TestCase):
     def test_symlink_out_of_repo_is_refused(self):
@@ -468,6 +487,14 @@ class SecurityEndToEnd(EndToEnd):
         self.cli("run", "--spec", "spec.md", "-f", "demo.kt")   # idempotent
         exclude = (self.root / ".git/info/exclude").read_text()
         self.assertEqual(exclude.count("/.deepseek/"), 1)
+
+    def test_crlf_repo_file_round_trips_through_git_apply(self):
+        (self.root / "demo.kt").write_bytes(KOTLIN.replace("\n", "\r\n").encode())
+        code, _ = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--apply")
+        self.assertEqual(code, 0)
+        data = (self.root / "demo.kt").read_bytes()
+        self.assertIn(b'"Hi, $name"', data)
+        self.assertEqual(data.count(b"\r\n"), data.count(b"\n"))
 
     def test_insecure_base_url_refused_before_any_call(self):
         def boom(**_):

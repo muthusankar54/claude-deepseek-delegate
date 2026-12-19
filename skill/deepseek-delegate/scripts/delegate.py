@@ -698,6 +698,7 @@ def build_messages(spec: str, criteria: list[dict[str, str]], files: dict[str, s
     if any("<file" in text or "</file" in text for text in files.values()):
         tag = f"file-{secrets.token_hex(6)}"
     for path, text in files.items():
+        text = to_lf(text)
         parts.append(f'<{tag} path="{path}">\n{text}')
         if not text.endswith("\n"):
             parts.append("\n")
@@ -737,12 +738,23 @@ def parse_edits(text: str) -> list[Edit]:
     return [Edit(m["path"], m["search"], m["replace"]) for m in BLOCK_RE.finditer(text)]
 
 
+def to_lf(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def is_crlf(text: str) -> bool:
+    """True when every line ending is CRLF (Git for Windows checks files out this way)."""
+    return "\r\n" in text and text.count("\r\n") == text.count("\n")
+
+
 def apply_edits(root: Path, files: dict[str, str],
                 edits: list[Edit]) -> dict[str, tuple[str | None, str]]:
-    """Apply edits in memory. Returns {path: (original or None if new, new text)}."""
+    """Apply edits in memory. Returns {path: (original or None if new, new text)}.
+    CRLF files are edited as LF (DeepSeek sees and writes LF) and get CRLF back on output."""
     originals: dict[str, str | None] = {}
     current: dict[str, str] = {}
     no_final_newline: set[str] = set()
+    crlf: set[str] = set()
     for index, edit in enumerate(edits, 1):
         path = check_model_path(edit.path)
         where = f"edit {index} ({path})"
@@ -760,7 +772,10 @@ def apply_edits(root: Path, files: dict[str, str],
             if path in files:
                 original = files[path]
                 work = original
-                if original and not original.endswith("\n"):
+                if is_crlf(original):
+                    crlf.add(path)
+                    work = to_lf(original)
+                if work and not work.endswith("\n"):
                     no_final_newline.add(path)
                     work = original + "\n"
                 originals[path], current[path] = original, work
@@ -770,37 +785,46 @@ def apply_edits(root: Path, files: dict[str, str],
             else:
                 originals[path], current[path] = None, ""
         text = current[path]
-        if edit.search == "":
+        search, replace = to_lf(edit.search), to_lf(edit.replace)
+        if search == "":
             if text:
                 raise ToolError(f"{where}: empty SEARCH, but the file already has content",
                                 5, "edit_mismatch")
-            current[path] = edit.replace
+            current[path] = replace
             continue
-        count = text.count(edit.search)
+        count = text.count(search)
         if count == 0:
-            first = safe_text(edit.search.strip().splitlines()[0], 80) if edit.search.strip() else ""
+            first = safe_text(search.strip().splitlines()[0], 80) if search.strip() else ""
             raise ToolError(f"{where}: SEARCH text not found (starts with {first!r})",
                             5, "edit_mismatch")
         if count > 1:
             raise ToolError(f"{where}: SEARCH text matches {count} places; it must be unique",
                             5, "edit_ambiguous")
-        current[path] = text.replace(edit.search, edit.replace, 1)
+        current[path] = text.replace(search, replace, 1)
 
     changes: dict[str, tuple[str | None, str]] = {}
     for path, text in current.items():
         if path in no_final_newline and text.endswith("\n"):
             text = text[:-1]
+        if path in crlf:
+            text = text.replace("\n", "\r\n")
         original = originals[path]
         if original is None or text != original:
             changes[path] = (original, text)
     return changes
 
 
+def lines_lf(text: str) -> list[str]:
+    """Lines split on LF only, ends kept. str.splitlines() also splits on form feed, U+2028
+    and others, which git does not treat as line breaks, and would corrupt the patch."""
+    return re.findall(r"[^\n]*\n|[^\n]+$", text)
+
+
 def make_diff(changes: dict[str, tuple[str | None, str]]) -> str:
     out: list[str] = []
     for path, (old, new) in sorted(changes.items()):
-        before = [] if old is None else old.splitlines(keepends=True)
-        after = new.splitlines(keepends=True)
+        before = [] if old is None else lines_lf(old)
+        after = lines_lf(new)
         out.append(f"diff --git a/{path} b/{path}\n")
         if old is None:
             out.append("new file mode 100644\n")
@@ -813,7 +837,7 @@ def make_diff(changes: dict[str, tuple[str | None, str]]) -> str:
 def diff_stats(diff: str) -> dict[str, list[int]]:
     stats: dict[str, list[int]] = {}
     path = None
-    for line in diff.splitlines():
+    for line in diff.split("\n"):
         if line.startswith("diff --git a/"):
             path = line.split(" b/", 1)[1]
             stats[path] = [0, 0]
@@ -1072,7 +1096,7 @@ def cmd_run(args: argparse.Namespace, api: ApiFn) -> int:
             with tracer.span(f"{TOOL}.check", root_span) as span:
                 diff = make_diff(changes)
                 diff_path = run_dir / "diff.patch"
-                diff_path.write_text(diff, encoding="utf-8")
+                diff_path.write_bytes(diff.encode("utf-8"))
                 check = git(root, "apply", "--check", "--whitespace=nowarn", str(diff_path))
                 if check.returncode != 0:
                     raise ToolError(f"git apply --check failed:\n{check.stderr.strip()}",
