@@ -5,6 +5,7 @@ import contextlib
 import datetime as dt
 import io
 import json
+import shlex
 import os
 import subprocess
 import sys
@@ -502,6 +503,227 @@ class SecurityEndToEnd(EndToEnd):
         code, _ = self.cli("run", "--spec", "spec.md", "-f", "demo.kt",
                            "--base-url", "http://evil.example", api=boom)
         self.assertEqual(code, 1)
+
+
+BAD_REPLY = block("demo.kt", '    return "Hello, $name"\n', '    return "Yo, $name"\n')
+CHECK_PY = """import os, sys
+text = open("demo.kt", encoding="utf-8").read()
+print("key=" + ("present" if "DEEPSEEK_API_KEY" in os.environ else "absent"))
+if '"Hi, $name"' not in text:
+    print("FAIL: greet must return Hi")
+    sys.exit(1)
+print("PASS")
+"""
+
+
+def cmdline(*argv: str) -> str:
+    return subprocess.list2cmdline(argv) if os.name == "nt" else " ".join(map(shlex.quote, argv))
+
+
+def sequence_api(*replies: str):
+    """Fake API that answers with each reply in turn (the last one repeats)."""
+    calls: list = []
+
+    def api(**kwargs):
+        calls.append(kwargs["messages"])
+        return fake_api(replies[min(len(calls), len(replies)) - 1])(**kwargs)
+    api.calls = calls
+    return api
+
+
+class EfficiencyUnitTests(unittest.TestCase):
+    def test_prompt_puts_sorted_files_before_spec(self):
+        content = ds.build_messages(SPEC, ds.parse_acceptance_criteria(SPEC),
+                                    {"b.kt": "b\n", "a.kt": "a\n"}, "fb", "prev",
+                                    frozenset({"b.kt"}))[1]["content"]
+        self.assertLess(content.index('path="a.kt"'), content.index('path="b.kt"'))
+        self.assertLess(content.index('path="b.kt"'), content.index("# Spec"))
+        self.assertLess(content.index("# Spec"), content.index("# Feedback"))
+        self.assertIn('path="b.kt" read-only="true"', content)
+        other = ds.build_messages(SPEC, [], {"a.kt": "a\n", "b.kt": "b\n"}, "other", None,
+                                  frozenset({"b.kt"}))[1]["content"]
+        self.assertTrue(other.startswith(content[:content.index("# Spec")]))   # cacheable prefix
+
+    def test_read_only_file_cannot_be_edited(self):
+        with self.assertRaises(ds.ToolError) as ctx:
+            ds.apply_edits(Path("/nonexistent-root"), {"t.kt": "x\n"},
+                           [ds.Edit("t.kt", "x\n", "y\n")], frozenset({"t.kt"}))
+        self.assertEqual((ctx.exception.code, ctx.exception.kind), (5, "read_only"))
+
+    def test_preflight_flags(self):
+        args = ds.parse_args(["run", "--spec", "x"])
+        warnings = ds.preflight("Add OAuth login and a payments page", [],
+                                {f"f{i}.kt": "" for i in range(6)}, frozenset(), args, [])
+        self.assertEqual([w["check"] for w in warnings],
+                         ["no_criteria", "too_many_files", "lead_only_topic"])
+        self.assertEqual(warnings[2]["topics"], ["auth_or_crypto", "payments"])
+        criteria = [{"id": f"AC{i}", "text": "x"} for i in range(12)]
+        warnings = ds.preflight("Rename the author field", criteria, {"a.kt": ""}, frozenset(),
+                                args, [])
+        self.assertEqual([w["check"] for w in warnings], ["may_truncate"])   # 'author' is not auth
+
+    def test_test_env_drops_secrets(self):
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k", "GITHUB_TOKEN": "t",
+                                          "MY_SETTING": "1"}):
+            env = ds.test_env([])
+            for name in ("DEEPSEEK_API_KEY", "GITHUB_TOKEN", "MY_SETTING"):
+                self.assertNotIn(name, env)
+            self.assertEqual(env["CI"], "1")
+            self.assertEqual(ds.test_env(["MY_SETTING"])["MY_SETTING"], "1")
+            with self.assertRaises(ds.ToolError):
+                ds.test_env(["GITHUB_TOKEN"])
+
+    def test_flat_price_entry(self):
+        prices = {"models": {"lead-x": {"input_cache_hit": 0.5, "input_cache_miss": 5.0,
+                                        "output": 25.0}}}
+        cost, tier = ds.estimate_cost(prices, "lead-x",
+                                      {"prompt_tokens": 1000, "completion_tokens": 1000},
+                                      dt.datetime(2026, 1, 5, 2, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual((cost, tier), (0.03, "flat"))
+
+
+class LoopEndToEnd(unittest.TestCase):
+    """--test-cmd, automatic fix rounds, pre-flight and lead accounting, in a real repo."""
+    _base_setup = EndToEnd.setUp
+    tearDown = EndToEnd.tearDown
+    cli = EndToEnd.cli
+    spans = EndToEnd.spans
+
+    def setUp(self):
+        self._base_setup()
+        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                        "commit", "-qm", "init"], cwd=self.root, check=True)
+        (self.root / "check.py").write_text(CHECK_PY)   # untracked: must reach the worktree
+        self.test_cmd = cmdline(sys.executable, "check.py")
+
+    def worktrees(self) -> int:
+        return len(subprocess.run(["git", "worktree", "list"], cwd=self.root,
+                                  capture_output=True, text=True).stdout.splitlines())
+
+    def test_failing_tests_go_back_to_deepseek_until_they_pass(self):
+        api = sequence_api(BAD_REPLY, GOOD_REPLY)
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--test-cmd",
+                             self.test_cmd, "--apply", "--json", api=api)
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        self.assertEqual((result["tests"]["status"], result["attempts"]), ("pass", 2))
+        self.assertNotIn("tail", result["tests"])
+        second = api.calls[1][1]["content"]
+        self.assertIn("FAIL: greet must return Hi", second)
+        self.assertIn("previous attempt", second)
+        self.assertIn('"Hi, $name"', (self.root / "demo.kt").read_text())   # applied on pass
+        self.assertIn("key=absent", Path(result["tests"]["log"]).read_text())
+        self.assertEqual(self.worktrees(), 1)                               # cleaned up
+        root = next(s for s in self.spans() if s["name"] == "deepseek_delegate.run")
+        self.assertEqual(root["attributes"]["deepseek_delegate.attempts"], 2)
+        self.assertEqual(root["attributes"]["gen_ai.usage.input_tokens"], 2000)
+
+    def test_tests_still_failing_exit_9_and_nothing_applied(self):
+        api = sequence_api(BAD_REPLY)
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--test-cmd",
+                             self.test_cmd, "--fix-rounds", "1", "--apply", "--json", api=api)
+        self.assertEqual(code, 9)
+        result = json.loads(out)
+        self.assertEqual((result["error_type"], result["tests"]["status"]), ("tests_failed", "fail"))
+        self.assertEqual(len(api.calls), 2)
+        self.assertEqual((self.root / "demo.kt").read_text(), KOTLIN)
+
+    def test_edit_mismatch_is_retried_without_the_lead(self):
+        api = sequence_api(block("demo.kt", "nope\n", "x\n"), GOOD_REPLY)
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--fix-rounds", "1",
+                             "--json", api=api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["attempts"], 2)
+        self.assertIn("could not be used", api.calls[1][1]["content"])
+
+    def test_read_only_tests_cannot_be_weakened(self):
+        cheat = block("check.py", "    sys.exit(1)\n", "    sys.exit(0)\n")
+        api = sequence_api(cheat, GOOD_REPLY)
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "-r", "check.py",
+                             "--test-cmd", self.test_cmd, "--fix-rounds", "1", "--json", api=api)
+        self.assertEqual(code, 0, out)
+        self.assertIn("read-only", api.calls[1][1]["content"])
+        self.assertEqual(json.loads(out)["tests"]["status"], "pass")
+
+    def test_high_risk_code_is_never_run(self):
+        risky = block("demo.kt", '    return "Hello, $name"\n', '    return eval("1")\n')
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--test-cmd",
+                             self.test_cmd, "--json", api=fake_api(risky))
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        self.assertEqual(result["tests"]["status"], "skipped")
+        self.assertFalse((Path(result["artifacts"]) / "tests-1.log").exists())
+
+    def test_missing_test_program_refused_before_any_call(self):
+        def boom(**_):
+            raise AssertionError("API called")
+        code, _ = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--test-cmd",
+                           "no-such-program-dsd --x", api=boom)
+        self.assertEqual(code, 1)
+
+    def test_preflight_strict_blocks_before_any_call(self):
+        (self.root / "vague.md").write_text("Add OAuth login to demo.kt\n")
+
+        def boom(**_):
+            raise AssertionError("API called")
+        code, out = self.cli("run", "--spec", "vague.md", "-f", "demo.kt", "--preflight",
+                             "strict", "--json", api=boom)
+        self.assertEqual((code, json.loads(out)["error_type"]), (1, "preflight"))
+        code, out = self.cli("run", "--spec", "vague.md", "-f", "demo.kt", "--dry-run", "--json")
+        self.assertEqual([w["check"] for w in json.loads(out)["preflight"]],
+                         ["no_criteria", "lead_only_topic"])
+
+    def test_usage_and_net_cost_in_stats(self):
+        prices = json.loads(ds.PRICES_FILE.read_text())
+        prices["models"]["lead-x"] = {"input_cache_hit": 0.5, "input_cache_miss": 5.0,
+                                      "output": 25.0}
+        self.home.mkdir(parents=True, exist_ok=True)
+        (self.home / "prices.json").write_text(json.dumps(prices))
+        _, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--task-id", "t9", "--json")
+        run_id = json.loads(out)["run_id"]
+        self.cli("verdict", run_id, "--met", "AC1,AC2", "--tests", "pass", "--accepted", "yes")
+        code, out = self.cli("usage", "--model", "lead-x", "--task-id", "t9", "--input", "2000",
+                             "--output", "400")
+        self.assertEqual(code, 0)
+        self.assertIn("~$0.02000", out)
+        code, out = self.cli("stats", "--json", "--lead-model", "lead-x")
+        stats = json.loads(out)
+        self.assertEqual(stats["lead"]["recorded"]["lead"]["cost_usd"], 0.02)
+        self.assertEqual(stats["lead"]["estimated"]["output"], 0)   # reported, not estimated
+        eff = stats["efficiency"]
+        self.assertEqual((eff["criteria_met"], eff["accepted_tasks"]), (2, 1))
+        self.assertTrue(eff["lead_cost_included"])
+        self.assertAlmostEqual(eff["cost_per_accepted_criterion_usd"],
+                               stats["cost_breakdown_usd"]["total"] / 2, places=5)
+        self.assertIsNotNone(eff["net_saving_estimate_usd"])
+        code, out = self.cli("stats", "--lead-model", "lead-x")
+        self.assertEqual(code, 0)
+        self.assertIn("net:", out)
+
+    def test_test_copy_writes_stay_in_the_worktree(self):
+        with open(self.root / ".git/info/exclude", "a") as exclude:
+            exclude.write("cache/\n")
+        (self.root / "cache").mkdir()
+        (self.root / "cache/seed.txt").write_text("seed")
+        writer = ("import pathlib; c = pathlib.Path('cache'); "
+                  "assert (c / 'seed.txt').read_text() == 'seed'; "
+                  "(c / 'out.txt').write_text('written by the tests')")
+        code, out = self.cli("run", "--spec", "spec.md", "-f", "demo.kt", "--test-copy", "cache",
+                             "--test-cmd", cmdline(sys.executable, "-c", writer), "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["tests"]["status"], "pass")
+        self.assertFalse((self.root / "cache/out.txt").exists())   # nothing wrote through
+        self.assertEqual((self.root / "cache/seed.txt").read_text(), "seed")
+        self.assertEqual(self.worktrees(), 1)
+
+    def test_negative_manual_cost_is_refused(self):
+        with self.assertRaises(ds.ToolError) as ctx:   # main() turns this into exit 1
+            self.cli("usage", "--task-id", "t", "--model", "m", "--cost", "-1")
+        self.assertEqual((ctx.exception.code, str(ctx.exception)), (1, "--cost cannot be negative"))
+        trace = self.root / ".deepseek/trace.jsonl"
+        names = [s["name"] for s in self.spans()] if trace.exists() else []
+        self.assertNotIn("deepseek_delegate.usage", names)
 
 
 if __name__ == "__main__":

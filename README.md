@@ -279,14 +279,20 @@ In src/Intake.kt add `fun nextReminderLabel(nowHour: Int, intervalHours: Int, en
 | Command | Purpose |
 |---|---|
 | `run --spec F -f FILE ...` | delegate one round. `--task-id`, `--feedback`, `--previous-diff`, `--model`, `--apply`, `--dry-run`, `--json`, `--max-rounds` (3), `--max-tokens` (16384), `--extra-body JSON` |
+| `run ... -r TEST --test-cmd "CMD"` | test loop: `-r` files are read-only, each attempt is tested in a throwaway worktree, failures go back to DeepSeek. `--fix-rounds` (2), `--test-setup`, `--test-copy PATH`, `--test-env NAME`, `--test-timeout` (600) |
+| `run ... --preflight warn\|strict\|off` | checks before any API call (criteria, file count, lead-only topics, truncation risk); `--max-files` (5) |
+| `usage --task-id T --model M --input N --output N` | record tokens the lead spent, for net cost in `stats` (`--role`, `--cost`, `--run-id`) |
 | `verdict RUN_ID` | record your review: `--met/--unmet AC ids` or `--match 0-1`, `--tests pass\|fail\|skipped`, `--accepted yes\|no`, `--notes` |
 | `judge RUN_ID` | LLM-as-judge: `--provider anthropic\|openai\|gemini\|deepseek`, `--model`, `--tests-log` |
-| `stats` | usage and quality summary: `--global`, `--since 7d`, `--json` |
+| `stats` | usage, quality and net-cost summary: `--global`, `--since 7d`, `--lead-model M`, `--json` |
 | `trace ID` | span tree for a run id or task id |
 
 Environment: `DEEPSEEK_API_KEY` (required), `DSD_MODEL`, `DSD_BASE_URL`, `DSD_HOME`
-(default `~/.deepseek-delegate`), `DSD_INVOKER` (`claude|openai|gemini`), `DSD_JUDGE_MODEL`.
-Exit codes 0–8 and what the agent should do for each are in
+(default `~/.deepseek-delegate`), `DSD_INVOKER` (`claude|openai|gemini`), `DSD_JUDGE_MODEL`,
+`DSD_LEAD_MODEL` (prices the lead in `stats`; add your lead model to
+`$DSD_HOME/prices.json` as `{"input_cache_hit": …, "input_cache_miss": …, "output": …}`
+in USD per million tokens).
+Exit codes 0–9 and what the agent should do for each are in
 [`SKILL.md`](skill/deepseek-delegate/SKILL.md#exit-codes-and-what-to-do).
 
 ## Observability: stats, traces and the LLM judge
@@ -312,6 +318,11 @@ model:     deepseek-flash: 1 runs
   `check_failed`, …), rounds per task.
 - **Match with the calling agent's requirements:** the lead's verdict per acceptance
   criterion, broken down by invoker (Claude vs GPT vs Gemini).
+- **Net cost:** with `--lead-model`, `stats` adds the lead's side of the bill (reported
+  with `usage`, or estimated from the spec, feedback and diffs), reviews per accepted task,
+  retry token share, cost per accepted criterion and a rough net-saving estimate. DeepSeek
+  retries are cheap; the lead reading failed attempts is not, which is why the test loop
+  exists.
 - **Independent check:** `judge` scores the diff against the spec with a model from a
   different family (spec compliance, correctness, scope discipline, style; 0–4 each, plus
   per-criterion evidence). `stats` reports the average gap between judge and lead; a
@@ -354,6 +365,13 @@ Schema and attribute names: [`references/observability.md`](skill/deepseek-deleg
 - **Run records stay local.** `.deepseek/` holds full prompts and responses; the tool adds it
   to `.git/info/exclude` so it is never committed.
 - **API keys are never logged.** Traces hold usage and metadata, not credentials.
+- **Test loop.** `--test-cmd` runs DeepSeek's code, so it runs only when no finding is high
+  and none is a network call, destructive command or secret read; in a throwaway git
+  worktree (ignored files such as `.env` are not copied); with an allowlist of environment
+  variables, so API keys and tokens never reach it; and with a timeout that kills the whole
+  process tree. Lead-written tests passed with `-r` cannot be edited to pass. Test output
+  that looks like it holds a secret is not sent back to DeepSeek. It is still not a
+  sandbox: for untrusted code, make the test command a container with no network.
 - **You review everything.** Nothing is applied without `--apply` or your own `git apply`.
   Review before running tests: tests execute DeepSeek's code with your permissions. A
   container or sandbox is safer for untrusted repos.
@@ -374,6 +392,10 @@ Report security issues privately through GitHub's "Report a vulnerability" on th
 | round cap (exit 7) | take over, or once retry on the same task id with `--model deepseek-v4-pro --max-rounds 4` |
 | `protected_path`, `unsafe_path`, `hidden_chars` (exit 8) | DeepSeek tried something unsafe; make that change yourself |
 | `review_required` (exit 8) | high-risk findings: review the saved diff line by line, then `git apply` it yourself if the spec asked for it |
+| `preflight` (exit 1) | the spec has no criteria, too many files, a lead-only topic or may truncate: tighten it or do it yourself |
+| tests still fail (exit 9) | read the last `tests-N.log` in the run folder; fix it yourself or rerun once with a sharper spec |
+| `could not create a test worktree` | the repo needs at least one commit; `--test-cmd` tests against HEAD plus your uncommitted changes |
+| tests can't find dependencies | add `--test-copy node_modules` (or your ignored deps folder; it is copied, so the tests can't change the original), or for a big folder `--test-setup "<install command>"` |
 | Windows: `python3` not found | use `py -3` or `python` |
 | Codex/Gemini can't reach the API | allow network to `api.deepseek.com` in its sandbox settings |
 
