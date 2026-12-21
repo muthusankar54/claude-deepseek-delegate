@@ -279,19 +279,24 @@ In src/Intake.kt add `fun nextReminderLabel(nowHour: Int, intervalHours: Int, en
 | Command | Purpose |
 |---|---|
 | `run --spec F -f FILE ...` | delegate one round. `--task-id`, `--feedback`, `--previous-diff`, `--model`, `--apply`, `--dry-run`, `--json`, `--max-rounds` (3), `--max-tokens` (16384), `--extra-body JSON` |
-| `run ... -r TEST --test-cmd "CMD"` | test loop: `-r` files are read-only, each attempt is tested in a throwaway worktree, failures go back to DeepSeek. `--fix-rounds` (2), `--test-setup`, `--test-copy PATH`, `--test-env NAME`, `--test-timeout` (600) |
+| `run ... --thinking off\|low\|high\|max\|default` | reasoning before the answer. **Off by default**: DeepSeek bills reasoning as output and counts it against the token limit. With it on, `--reasoning-tokens` (16384) is added on top of `--max-tokens` |
+| `run ... --verify` | a second DeepSeek model (`--verify-model`, default `deepseek-v4-pro`) checks the diff against each criterion; unmet ones go back for a fix round. A filter, not an acceptance |
+| `draft --intent F -f FILE ...` | DeepSeek writes the spec from a few lines of yours; you correct it, then pass it to `run` |
+| `run ... -r TEST --test-cmd "CMD"` | test loop: `-r` files are read-only, each attempt is tested in a throwaway worktree, failures go back to DeepSeek. `--fix-rounds` (2), `--test-setup`, `--test-copy PATH`, `--test-env NAME`, `--test-timeout` (600), `--test-sandbox auto\|off\|require` |
 | `run ... --preflight warn\|strict\|off` | checks before any API call (criteria, file count, lead-only topics, truncation risk); `--max-files` (5) |
 | `usage --task-id T --model M --input N --output N` | record tokens the lead spent, for net cost in `stats` (`--role`, `--cost`, `--run-id`) |
 | `verdict RUN_ID` | record your review: `--met/--unmet AC ids` or `--match 0-1`, `--tests pass\|fail\|skipped`, `--accepted yes\|no`, `--notes` |
 | `judge RUN_ID` | LLM-as-judge: `--provider anthropic\|openai\|gemini\|deepseek`, `--model`, `--tests-log` |
-| `stats` | usage, quality and net-cost summary: `--global`, `--since 7d`, `--lead-model M`, `--json` |
+| `stats` | usage, quality, leverage and net-cost summary: `--global`, `--since 7d`, `--lead-price-in USD --lead-price-out USD` (your lead model's price per million tokens), `--lead-model M`, `--json` |
 | `trace ID` | span tree for a run id or task id |
 
-Environment: `DEEPSEEK_API_KEY` (required), `DSD_MODEL`, `DSD_BASE_URL`, `DSD_HOME`
-(default `~/.deepseek-delegate`), `DSD_INVOKER` (`claude|openai|gemini`), `DSD_JUDGE_MODEL`,
-`DSD_LEAD_MODEL` (prices the lead in `stats`; add your lead model to
-`$DSD_HOME/prices.json` as `{"input_cache_hit": …, "input_cache_miss": …, "output": …}`
-in USD per million tokens).
+Environment: `DEEPSEEK_API_KEY` (required), `DSD_MODEL`, `DSD_THINKING` (default `off`),
+`DSD_VERIFY_MODEL`, `DSD_BASE_URL`, `DSD_ALLOWED_HOSTS` (extra API hosts, comma-separated;
+without it requests go only to `api.deepseek.com` or localhost), `DSD_TEST_SANDBOX`
+(`auto|off|require`), `DSD_HOME` (default `~/.deepseek-delegate`), `DSD_INVOKER`
+(`claude|openai|gemini`), `DSD_JUDGE_MODEL`, `DSD_LEAD_MODEL` (prices the lead in `stats`
+from `$DSD_HOME/prices.json`, as `{"input_cache_hit": …, "input_cache_miss": …,
+"output": …}` in USD per million tokens).
 Exit codes 0–9 and what the agent should do for each are in
 [`SKILL.md`](skill/deepseek-delegate/SKILL.md#exit-codes-and-what-to-do).
 
@@ -333,20 +338,44 @@ Schema and attribute names: [`references/observability.md`](skill/deepseek-deleg
 ## Safety and privacy
 
 - **Your code is sent to DeepSeek's API.** Read DeepSeek's terms and privacy policy and
-  make sure your employer or client allows it before using this on their code.
-- **Secret guard.** The tool refuses to send `.env*`, key stores, `*.pem`/`*.key`,
-  `local.properties`, anything with `secret`/`credential` in its name, binaries,
-  non-UTF-8 files and **git-ignored files**. It scans the spec, feedback and every file for
-  private keys, cloud/API tokens and hard-coded passwords, and reports only the location,
-  never the secret.
+  make sure your employer or client allows it before using this on their code. Treat
+  anything you send as disclosed: check whether the terms that apply to your account let
+  DeepSeek use API inputs to improve its models.
+- **Secret guard.** Only the spec, the feedback and the files named with `-f` or `-r` are
+  sent. The tool refuses, before any API call (exit 2):
+  - *by name:* `.env*`, `.envrc`, key stores, `*.pem`/`*.key`, `local.properties`,
+    `service-account*.json`, `wp-config.php`, anything with `secret`/`credential` in its
+    name, binaries, non-UTF-8 files and **git-ignored files**;
+  - *by your own list:* any file matching `<repo>/.deepseekignore` (`.gitignore` syntax),
+    for folders this repository must never send, such as `infra/` or customer fixtures;
+  - *by content:* private keys, cloud and vendor tokens, credentials in URLs and connection
+    strings, and a credential under any common spelling: `DB_PASSWORD = "…"`,
+    `"api_key": "…"`, and, in config files, unquoted `PASSWORD=…` or `password: …`.
+    References (`${VAR}`), placeholders and code that merely handles a password are not
+    blocked;
+  - *by value:* any text that contains the value of a secret found in this machine's
+    environment or in the repository's `.env` files, wherever and however it appears.
+
+  The same checks run on the final prompt, on test output before it goes back to DeepSeek,
+  and on what `judge` and `draft` send. Errors name the file, the line and the source of
+  the secret, never the secret. Each run saves `outbound.json`: every file sent, with its
+  size and SHA-256. A line that is a false alarm can carry a `dsd:allow` comment (also
+  `pragma: allowlist secret` or `gitleaks:allow`); the marker skips only the name-based
+  check, and DeepSeek adding one is a high finding. Measured on the Python standard
+  library and 6,000 installed package files, the guard flagged about 3 files in 1,000.
 - **Model output is untrusted, and treated that way.** Prompt injection can come in through
   your repo's files (aimed at DeepSeek) or through DeepSeek's reply (aimed at your agent).
   - *Paths:* relative POSIX only; no `..`, backslashes, drive letters, `.git` at any depth
     or case, reserved Windows names, or symlinks that leave the repo. DeepSeek can edit
     only files you sent with `-f`.
   - *Protected files:* DeepSeek can never write agent instruction files (`CLAUDE.md`,
-    `AGENTS.md`, `GEMINI.md`, `.claude/`, `.cursor/`, `.mcp.json`), `.envrc`, `*.pth` or
-    `.deepseek/`, and can never create CI workflows, git hooks or editor settings (exit 8).
+    `AGENTS.md`, `GEMINI.md`, `.claude/`, `.cursor/`, `.mcp.json`), `.envrc`, `*.pth`,
+    `.deepseekignore` or `.deepseek/`, and can never create CI workflows, git hooks, editor
+    settings or test-runner config such as `pytest.ini`, `conftest.py` or `jest.config.*`
+    (exit 8). A new test config could deselect the failing tests and make "tests pass"
+    mean nothing.
+  - *Complete replies only:* a reply is used only if the model finished normally and every
+    edit block it started is whole. A cut-off or half-written reply is refused (exit 4).
   - *Hidden characters:* invisible, bidirectional ("Trojan Source"), Unicode-tag and
     terminal control characters in added code are refused (exit 8).
   - *Findings:* added lines are scanned for process execution, `eval`, network calls (with
@@ -359,19 +388,34 @@ Schema and attribute names: [`references/observability.md`](skill/deepseek-deleg
   - *Prompt hardening:* the implementer prompt carries security rules, file blocks switch to
     random tags if a file tries to fake one, and the judge sees the diff in random
     `<untrusted-…>` tags.
-- **Transport.** `--base-url` must be `https` (plain `http` only for localhost), redirects
-  are never followed (the API key never goes to another host), responses are capped at
-  32 MB, and `--extra-body` cannot replace the model, messages or tools.
+- **Transport.** Requests go only to `api.deepseek.com` or localhost unless you list
+  another host in `DSD_ALLOWED_HOSTS`: a `--base-url` flag alone cannot point a run at
+  another server. The URL must be `https` (plain `http` only for localhost), redirects are
+  never followed (the API key never goes to another host), responses are capped at 32 MB,
+  and `--extra-body` cannot replace the model, messages or tools.
 - **Run records stay local.** `.deepseek/` holds full prompts and responses; the tool adds it
   to `.git/info/exclude` so it is never committed.
 - **API keys are never logged.** Traces hold usage and metadata, not credentials.
 - **Test loop.** `--test-cmd` runs DeepSeek's code, so it runs only when no finding is high
-  and none is a network call, destructive command or secret read; in a throwaway git
-  worktree (ignored files such as `.env` are not copied); with an allowlist of environment
-  variables, so API keys and tokens never reach it; and with a timeout that kills the whole
-  process tree. Lead-written tests passed with `-r` cannot be edited to pass. Test output
-  that looks like it holds a secret is not sent back to DeepSeek. It is still not a
-  sandbox: for untrusted code, make the test command a container with no network.
+  and none is a network call, destructive command, secret read or changed manifest; in a
+  throwaway git worktree (ignored files such as `.env` are not copied, and `--test-copy`
+  refuses secret files); with an allowlist of environment variables, so API keys and
+  tokens never reach it; and with a timeout that kills the whole process tree.
+  Lead-written tests passed with `-r` cannot be edited to pass. Test output that looks
+  like it holds a secret is not sent back to DeepSeek, and local paths are removed from it.
+- **Sandbox (macOS).** Those findings are pattern matches, and code can be written to slip
+  past them, so on macOS the tests also run under `sandbox-exec`: no outbound network and
+  no DNS (localhost still works); local sockets only inside temp folders, so not Docker's
+  or the ssh agent's; no read access to credential stores (`~/.ssh`, `~/.aws`,
+  `~/.config/gh`, browser profiles, …) or to the secret-named files found in the real
+  repository (`.env*`, keys, credential files; the search goes six folders deep and skips
+  dependency folders); and no write access to the real repository or to shell start-up
+  files. The JSON reports
+  `tests.sandbox` as `macos-seatbelt` or `none`. It is `none` on Linux and Windows, and
+  whenever the tool itself runs inside another sandbox (most coding agents' own): there,
+  make the test command a container with no network. `--test-sandbox require` refuses to
+  run tests without one. A test run the sandbox stops (a network install, for example)
+  ends the loop with a reason instead of being sent to DeepSeek as a code failure.
 - **You review everything.** Nothing is applied without `--apply` or your own `git apply`.
   Review before running tests: tests execute DeepSeek's code with your permissions. A
   container or sandbox is safer for untrusted repos.
@@ -386,10 +430,17 @@ Report security issues privately through GitHub's "Report a vulnerability" on th
 |---|---|
 | `DEEPSEEK_API_KEY is not set` (exit 1) | set the key, open a new terminal, restart your agent |
 | `blocked …` (exit 2) | the file or text looks secret, ignored or binary; leave it out |
+| `looks like a hard-coded credential` on a line that is not one | add a `dsd:allow` comment to that line yourself (the agent must not), or leave the file out |
+| `contains the value of environment variable X` | the text holds a real secret from your environment or `.env`; remove it from the file or spec |
+| `listed in .deepseekignore` (exit 2) | this repository's own rule; edit `.deepseekignore` if the file may be sent |
+| `is not an allowed host` (exit 1) | add the host to `DSD_ALLOWED_HOSTS` if you really use another endpoint |
+| `cut off while the model was still reasoning` (exit 4) | use the default `--thinking off`, or raise `--reasoning-tokens` |
+| `edit block(s) were started but only N are complete` (exit 4) | the reply was cut off or malformed; split the task or raise `--max-tokens` |
+| tests stop with `the sandbox blocked something` | the test command needs network or a blocked path: copy dependencies in with `--test-copy`, or pass `--test-sandbox off` if you accept that |
 | `HTTP 401/402/429` (exit 3) | check the key, your DeepSeek balance, or wait and retry |
 | `SEARCH text not found` (exit 5) | rerun with the error as `--feedback`; files must be passed with `-f` |
 | `git apply --check failed` (exit 6) | you have local edits to those files; commit or stash, then rerun |
-| round cap (exit 7) | take over, or once retry on the same task id with `--model deepseek-v4-pro --max-rounds 4` |
+| round cap (exit 7) | take over, or once retry on the same task id with `--model deepseek-v4-pro --thinking high --max-rounds 4` |
 | `protected_path`, `unsafe_path`, `hidden_chars` (exit 8) | DeepSeek tried something unsafe; make that change yourself |
 | `review_required` (exit 8) | high-risk findings: review the saved diff line by line, then `git apply` it yourself if the spec asked for it |
 | `preflight` (exit 1) | the spec has no criteria, too many files, a lead-only topic or may truncate: tighten it or do it yourself |
@@ -439,6 +490,17 @@ script dependency-free, and add a test for every behaviour change.
 
 - Cost is an **estimate** from `prices.json`; DeepSeek's holiday off-peak pricing is not
   modelled. Your DeepSeek dashboard is the source of truth.
+- The secret guard matches names, formats and the values of secrets it can find on this
+  machine. It does not recognise customer data, internal hostnames, a password shorter than
+  8 characters, or a secret stored under a neutral name (`"key": "…"`) that is in neither
+  your environment nor a `.env` file. Use `.deepseekignore` for whole folders.
+- The test sandbox exists only on macOS, and not when the tool runs inside another sandbox.
+  Elsewhere the test worktree still shares the repository's `.git` directory, so use a
+  container for code you do not trust.
+- The lead's own token use is not captured automatically: no agent exposes it to a shell
+  command. `stats` estimates it from what the lead wrote and read, or takes it from `usage`.
+- `--verify` uses a DeepSeek model to check DeepSeek's work. Same-family judges are lenient;
+  it removes obvious misses before your review and replaces none of it.
 - Skill discovery from `~/.agents/skills` (Gemini CLI) and `~/.codex/skills` (Codex) follows
   current documentation but may change between releases; the `--with-instructions`
   section works regardless.
