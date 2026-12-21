@@ -34,6 +34,9 @@ attributes), so the file can be converted to OTLP later without losing informati
 | `deepseek_delegate.usage` | - (run's trace if `--run-id`) | tokens the lead or a reviewer reported |
 | `deepseek_delegate.verdict` | - (same trace) | the calling agent's review |
 | `deepseek_delegate.judge` | - (same trace) | LLM-as-judge score |
+| `deepseek_delegate.draft` | - | one `draft` call; its `chat` child carries `role: draft` |
+
+A `chat` span with `role: verify` is the `--verify` check of an attempt.
 
 ## Attributes
 
@@ -49,23 +52,33 @@ Tool attributes (`deepseek_delegate.*`): `run_id`, `task_id`, `round`, `invoker`
 `version`, `status`, `exit_code`, `context_files`, `context_bytes`, `acceptance_criteria`,
 `edit_blocks`, `files_changed`, `lines_added`, `lines_removed`, `notes`,
 `attempts`, `fix_rounds`, `test_cmd`, `tests`, `preflight`, `read_only_files`,
-`spec_chars`, `feedback_chars`, `diff_chars`, `added_chars`;
-per attempt (`chat`, `edits`, `inspect`, `check`, `test` spans): `attempt`; test:
-`tests_exit_code`, `tests_timed_out`; usage: `role`;
+`spec_chars`, `feedback_chars`, `diff_chars`, `added_chars`, `thinking`,
+`thinking_fallback`, `api_calls`, `verify`, `verify_unmet`;
+per attempt (`chat`, `edits`, `inspect`, `check`, `test` spans): `attempt`; chat: `thinking`,
+`role` (`verify` or `draft`; absent for the implementer); test:
+`tests_exit_code`, `tests_timed_out`, `sandbox` (`macos-seatbelt` or `none`),
+`sandbox_denied`; draft: `draft_id`, `intent_chars`, `draft_chars`; usage: `role`;
 `findings_high`, `findings_medium`, `finding_rules`,
 `cost_usd`, `price_tier`, `reasoning_chars`; verdict: `reviewer`, `match_score`,
 `criteria_met`, `criteria_unmet`, `criteria_total`, `tests`, `accepted`, `notes`;
 judge: `judge.score`, `judge.criteria_ratio`, `judge.rubric`, `judge.scores`,
 `judge.verdict`, `judge.unmet`, `judge.self_preference_risk`.
 
-`error.type` values: `secret_blocked`, `usage`, `http_<code>`, `network`, `bad_response`,
-`truncated`, `no_edits`, `no_change`, `edit_mismatch`, `edit_ambiguous`,
-`edit_unseen_file`, `unsafe_path`, `protected_path`, `hidden_chars`, `review_required`,
-`check_failed`, `apply_failed`, `round_cap`, `read_only`, `preflight`, `test_setup`,
-`tests_failed`.
+`error.type` values: `secret_blocked`, `ignored_by_policy`, `host_not_allowed`, `usage`,
+`http_<code>`, `network`, `bad_response`, `truncated`, `truncated_reasoning`, `incomplete`,
+`malformed_edits`, `no_edits`, `no_change`, `no_criteria` (draft), `edit_mismatch`,
+`edit_ambiguous`, `edit_unseen_file`, `unsafe_path`, `protected_path`, `hidden_chars`,
+`review_required`, `check_failed`, `apply_failed`, `round_cap`, `read_only`, `preflight`,
+`test_setup`, `tests_failed`.
 
-With `--test-cmd` or `--fix-rounds`, one run can hold several attempts: the root span's
-`gen_ai.usage.*` and `cost_usd` are the sums, and each `chat` span carries its `attempt`.
+With `--test-cmd`, `--verify` or `--fix-rounds`, one run can hold several API calls: the
+root span's `gen_ai.usage.*` and `cost_usd` are the sums, and each `chat` span carries its
+`attempt`. The root span is updated after every call, so a run that fails later still
+carries what it spent. `stats` sums the `chat` spans themselves, which also counts the
+failed runs of versions before 1.2.0 (their root spans held no totals).
+
+A round is a run that got an answer from the API: dry runs, and runs stopped before any
+call, do not count towards `--max-rounds`.
 
 Span `deepseek_delegate.inspect` (between `edits` and `check`) holds the output-safety
 scan of every line DeepSeek added.
@@ -79,9 +92,14 @@ scan of every line DeepSeek added.
 - judge: average score and average absolute gap vs the caller's match score
 - per invoker (claude / openai / gemini): runs, ok, average match
 - per model and per failure type
-- lead (`--lead-model` or `DSD_LEAD_MODEL`): tokens and cost the lead reported with
-  `usage`, or, for tasks without a report, an estimate (spec and feedback as lead output,
-  each returned diff as lead input, ~4 characters a token)
+- lead: tokens and cost the lead reported with `usage`, or, for tasks without a report, an
+  estimate (each task's spec once and every round's feedback as lead output, each returned
+  diff as lead input, ~4 characters a token). Price it with `--lead-price-in` and
+  `--lead-price-out` (USD per million tokens), or `--lead-model` / `DSD_LEAD_MODEL` for a
+  model in the price table
+- leverage: characters of accepted code per character the lead wrote to get it (the spec
+  plus feedback of accepted tasks). Near 1 the lead typed about as much as it received,
+  and delegation is not saving output; a shorter spec, a bigger task or `draft` raises it
 - efficiency: accepted tasks, criteria met, reviews per accepted task (how often the lead
   had to read a result), automatic fix attempts, retry token share, cost per accepted
   criterion (DeepSeek + judge + lead), the lead-only estimate (the lead writing the accepted
