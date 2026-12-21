@@ -1608,8 +1608,11 @@ def scrub_local_paths(text: str, tree: Path, home: Path | None = None) -> str:
     """Test output with this machine's paths shortened: they say nothing useful to DeepSeek
     and name the machine and its user."""
     home = home or Path.home()
-    pairs = {(os.path.realpath(tree), "."), (str(tree), "."),
-             (os.path.realpath(home), "~"), (str(home), "~")}
+    pairs = set()
+    for path, short in ((tree, "."), (home, "~")):
+        for form in (os.path.realpath(path), str(path)):
+            pairs.add((form, short))
+            pairs.add((form.replace("\\", "/"), short))   # C:/Users/... as git and node print it
     for local, short in sorted(pairs, key=lambda pair: -len(pair[0])):
         if len(local) > 3:      # never "/" or a drive root: that would rewrite every path
             text = text.replace(local, short)
@@ -1898,13 +1901,16 @@ def cmd_run(args: argparse.Namespace, api: ApiFn) -> int:
                 run_dir.mkdir(parents=True, exist_ok=True)
                 (run_dir / "prompt.md").write_text(prompt_text, encoding="utf-8")
                 (run_dir / "spec.md").write_text(spec, encoding="utf-8")
-                # The audit record of what leaves the machine: names, sizes and hashes.
+                # The audit record of what leaves the machine: names, sizes and hashes of each
+                # file as the prompt carries it (LF line endings, see build_messages), so the
+                # record matches what was sent even for a CRLF checkout.
+                sent = {path: to_lf(text).encode("utf-8") for path, text in files.items()}
                 outbound = {
                     "host": api_host, "model": args.model,
-                    "files": [{"path": path, "bytes": len(text.encode("utf-8")),
-                               "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "files": [{"path": path, "bytes": len(data),
+                               "sha256": hashlib.sha256(data).hexdigest(),
                                "read_only": path in read_only}
-                              for path, text in sorted(files.items())],
+                              for path, data in sorted(sent.items())],
                     "spec_bytes": len(spec.encode("utf-8")),
                     "feedback_bytes": len((feedback or "").encode("utf-8")),
                     "previous_diff_bytes": len((previous or "").encode("utf-8")),

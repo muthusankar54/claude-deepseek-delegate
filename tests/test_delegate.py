@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import http.server
 import io
 import json
@@ -958,9 +959,21 @@ class SecretGuardTests(unittest.TestCase):
                                          "scores": {"a": 4}})[1], 0.5)
 
     def test_paths_are_scrubbed_without_mangling_output_when_home_is_the_root(self):
-        text = "at /work/tree/app.py and /etc/hosts"
-        self.assertEqual(ds.scrub_local_paths(text, Path("/work/tree"), Path("/")),
-                         "at ./app.py and /etc/hosts")
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(os.path.realpath(tmp)) / "tree"
+            root = Path(tree.anchor)          # "/" here, a drive root such as "D:\" on Windows
+            text = f"at {tree / 'app.py'} and {root / 'etc' / 'hosts'}"
+            self.assertEqual(ds.scrub_local_paths(text, tree, root),
+                             f"at .{os.sep}app.py and {root / 'etc' / 'hosts'}")
+
+    def test_paths_are_scrubbed_in_both_slash_styles(self):
+        # On Windows, git, node and many test runners print C:/Users/... with forward slashes.
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(os.path.realpath(tmp)) / "tree"
+            text = f"{tree.as_posix()}/a.py and {tree}{os.sep}b.py"
+            scrubbed = ds.scrub_local_paths(text, tree, Path(tree.anchor))
+            self.assertNotIn(tree.as_posix(), scrubbed)
+            self.assertNotIn(str(tree), scrubbed)
 
     def test_credential_files_are_never_sent_by_name(self):
         for name in (".envrc", "home/.pgpass", ".my.cnf", "wp-config.php", "local.settings.json",
@@ -1039,6 +1052,19 @@ class OutboundEndToEnd(RepoCase):
         self.assertEqual(outbound["spec_bytes"], len(SPEC))
         saved = json.loads((Path(result["artifacts"]) / "outbound.json").read_text())
         self.assertEqual(saved, outbound)
+
+    def test_outbound_record_describes_the_text_sent_not_the_file_on_disk(self):
+        # Git for Windows checks files out with CRLF; the prompt carries them as LF, and the
+        # audit record must hash what actually left the machine.
+        (self.root / "demo.kt").write_bytes(KOTLIN.replace("\n", "\r\n").encode())
+        code, out = self.cli(*RUN, "--dry-run")
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        entry = result["outbound"]["files"][0]
+        sent = KOTLIN.encode()
+        self.assertEqual((entry["bytes"], entry["sha256"]),
+                         (len(sent), hashlib.sha256(sent).hexdigest()))
+        self.assertIn(KOTLIN, Path(result["prompt"]).read_text(encoding="utf-8"))
 
 
 class TestLoopGuardTests(CommittedRepoCase):
